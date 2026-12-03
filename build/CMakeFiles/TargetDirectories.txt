@@ -1,0 +1,3 @@
+/home/dell/projects/netlens/build/CMakeFiles/packet_sniffer.dir
+/home/dell/projects/netlens/build/CMakeFiles/edit_cache.dir
+/home/dell/projects/netlens/build/CMakeFiles/rebuild_cache.dir

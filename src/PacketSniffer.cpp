@@ -1,38 +1,49 @@
 #include "PacketSniffer.h"
-#include <iostream>
+#include <algorithm>
 #include <arpa/inet.h>
+#include <cstring>
+#include <iostream>
 #include <netinet/ip.h>
 #include <netinet/tcp.h>
 #include <netinet/udp.h>
-#include <cstring>
 
 PacketSniffer::PacketSniffer(const std::string& interface, const std::string& filter)
-    : interface(interface), filter(filter), handle(nullptr) {}
+    : interface_(interface), filter_(filter) {}
 
 PacketSniffer::~PacketSniffer() {
     stopCapture();
 }
 
+void PacketSniffer::setPacketHandler(PacketCallback handler) {
+    packet_handler_ = std::move(handler);
+}
+
 bool PacketSniffer::startCapture() {
-    char errbuf[PCAP_ERRBUF_SIZE];
-    handle = pcap_open_live(interface.c_str(), BUFSIZ, 1, 1000, errbuf);
-    if (handle == nullptr) {
-        std::cerr << "Couldn't open device " << interface << ": " << errbuf << std::endl;
+    char errbuf[PCAP_ERRBUF_SIZE]{};
+    handle_ = pcap_open_live(interface_.c_str(), 65535, 1, 250, errbuf);
+    if (handle_ == nullptr) {
+        std::cerr << "Couldn't open device " << interface_ << ": " << errbuf << '\n';
         return false;
     }
 
-    if (pcap_compile(handle, &fp, filter.c_str(), 0, PCAP_NETMASK_UNKNOWN) == -1) {
-        std::cerr << "Couldn't parse filter " << filter << ": " << pcap_geterr(handle) << std::endl;
-        return false;
+    if (!filter_.empty()) {
+        if (pcap_compile(handle_, &fp_, filter_.c_str(), 1, PCAP_NETMASK_UNKNOWN) == -1) {
+            std::cerr << "Couldn't parse filter \"" << filter_ << "\": " << pcap_geterr(handle_) << '\n';
+            stopCapture();
+            return false;
+        }
+        filter_compiled_ = true;
+
+        if (pcap_setfilter(handle_, &fp_) == -1) {
+            std::cerr << "Couldn't install filter \"" << filter_ << "\": " << pcap_geterr(handle_) << '\n';
+            stopCapture();
+            return false;
+        }
     }
 
-    if (pcap_setfilter(handle, &fp) == -1) {
-        std::cerr << "Couldn't install filter " << filter << ": " << pcap_geterr(handle) << std::endl;
-        return false;
-    }
-
-    if (pcap_loop(handle, 0, pcapCallback, reinterpret_cast<u_char*>(this)) == -1) {
-        std::cerr << "Error during packet capture: " << pcap_geterr(handle) << std::endl;
+    int rc = pcap_loop(handle_, -1, pcapCallback, reinterpret_cast<u_char*>(this));
+    if (rc == -1) {
+        std::cerr << "Error during packet capture: " << pcap_geterr(handle_) << '\n';
         return false;
     }
 
@@ -40,63 +51,85 @@ bool PacketSniffer::startCapture() {
 }
 
 void PacketSniffer::stopCapture() {
-    if (handle) {
-        pcap_breakloop(handle);
-        pcap_freecode(&fp);
-        pcap_close(handle);
-        handle = nullptr;
+    if (handle_) {
+        pcap_breakloop(handle_);
+        if (filter_compiled_) {
+            pcap_freecode(&fp_);
+            filter_compiled_ = false;
+        }
+        pcap_close(handle_);
+        handle_ = nullptr;
     }
 }
 
 void PacketSniffer::pcapCallback(u_char* args, const struct pcap_pkthdr* header, const u_char* packet) {
     auto* sniffer = reinterpret_cast<PacketSniffer*>(args);
-
-    const int ethernet_header_length = 14;
-
-    if (header->caplen < ethernet_header_length) {
-  
+    if (!sniffer || !sniffer->packet_handler_ || !header || !packet) {
         return;
     }
 
-    const u_char* ip_packet = packet + ethernet_header_length;
-    int ip_packet_len = header->caplen - ethernet_header_length;
+    constexpr uint32_t kEthernetHeaderLen = 14;
+    if (header->caplen < kEthernetHeaderLen) {
+        return;
+    }
 
-    struct ip* ip_hdr = (struct ip*)ip_packet;
-    if (ip_packet_len < sizeof(struct ip)) {
+    const u_char* ip_packet = packet + kEthernetHeaderLen;
+    uint32_t cap_ip_len = header->caplen - kEthernetHeaderLen;
+
+    if (cap_ip_len < sizeof(struct ip)) {
+        return;
+    }
+
+    const auto* ip_hdr = reinterpret_cast<const struct ip*>(ip_packet);
+    if (ip_hdr->ip_v != 4) {
+        return;
+    }
+
+    uint32_t ip_header_len = static_cast<uint32_t>(ip_hdr->ip_hl) * 4;
+    if (ip_header_len < sizeof(struct ip) || cap_ip_len < ip_header_len) {
+        return;
+    }
+
+    uint16_t ip_total_len = ntohs(ip_hdr->ip_len);
+    uint32_t effective_ip_len = cap_ip_len;
+    if (ip_total_len >= ip_header_len && ip_total_len < effective_ip_len) {
+        effective_ip_len = ip_total_len;
+    }
+
+    char src_buf[INET_ADDRSTRLEN]{};
+    char dst_buf[INET_ADDRSTRLEN]{};
+    if (!inet_ntop(AF_INET, &ip_hdr->ip_src, src_buf, sizeof(src_buf)) ||
+        !inet_ntop(AF_INET, &ip_hdr->ip_dst, dst_buf, sizeof(dst_buf))) {
         return;
     }
 
     PacketInfo info;
-    info.src_ip = inet_ntoa(ip_hdr->ip_src);
-    info.dst_ip = inet_ntoa(ip_hdr->ip_dst);
+    info.src_ip = src_buf;
+    info.dst_ip = dst_buf;
     info.protocol = ip_hdr->ip_p;
     info.size = header->len;
 
-    info.src_port = 0;
-    info.dst_port = 0;
-
     if (ip_hdr->ip_p == IPPROTO_TCP) {
-        const struct tcphdr* tcp_hdr = (struct tcphdr*)(ip_packet + ip_hdr->ip_hl * 4);
-        if (ip_packet_len >= (ip_hdr->ip_hl * 4 + sizeof(struct tcphdr))) {
+        if (effective_ip_len >= ip_header_len + sizeof(struct tcphdr)) {
+            const auto* tcp_hdr = reinterpret_cast<const struct tcphdr*>(ip_packet + ip_header_len);
             info.src_port = ntohs(tcp_hdr->th_sport);
             info.dst_port = ntohs(tcp_hdr->th_dport);
 
-            int tcp_header_len = tcp_hdr->th_off * 4;
-            int http_data_len = ip_packet_len - ip_hdr->ip_hl * 4 - tcp_header_len;
-            if (http_data_len > 0) {
-                const char* http_data_ptr = (const char*)(ip_packet + ip_hdr->ip_hl * 4 + tcp_header_len);
-                info.http_data = std::string(http_data_ptr, http_data_len);
+            uint32_t tcp_header_len = static_cast<uint32_t>(tcp_hdr->th_off) * 4;
+            uint32_t payload_offset = ip_header_len + tcp_header_len;
+            if (tcp_header_len >= sizeof(struct tcphdr) && effective_ip_len > payload_offset) {
+                uint32_t payload_len = effective_ip_len - payload_offset;
+                const auto* payload_ptr = reinterpret_cast<const char*>(ip_packet + payload_offset);
+                info.http_data.assign(payload_ptr, payload_len);
             }
         }
     } else if (ip_hdr->ip_p == IPPROTO_UDP) {
-        const struct udphdr* udp_hdr = (struct udphdr*)(ip_packet + ip_hdr->ip_hl * 4);
-        if (ip_packet_len >= (ip_hdr->ip_hl * 4 + sizeof(struct udphdr))) {
+        if (effective_ip_len >= ip_header_len + sizeof(struct udphdr)) {
+            const auto* udp_hdr = reinterpret_cast<const struct udphdr*>(ip_packet + ip_header_len);
             info.src_port = ntohs(udp_hdr->uh_sport);
             info.dst_port = ntohs(udp_hdr->uh_dport);
         }
     }
 
-    if (sniffer->packetHandler) {
-        sniffer->packetHandler(info);
-    }
+    sniffer->packet_handler_(info);
 }
